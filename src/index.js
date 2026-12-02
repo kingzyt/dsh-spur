@@ -330,6 +330,31 @@ function reminderText(options, tools) {
   ].join('\n')
 }
 
+/**
+ * 注入文字的头一行：只有一句「这是什么、要不要回」，不解释插件机制。
+ */
+const INJECTION_PREAMBLE = '以下是常驻要求，不用回复'
+
+/**
+ * 开关打开时塞给正在运行的会话的那段文字。
+ *
+ * 正文就是面板里可编辑的「追加的提示词」原文：用户在那段文字里自己写了
+ * 「不用问我」「该提交就提交」这类规矩，注入的作用是让它提前生效，而不是
+ * 替它再讲一遍。前面只加一行说明，好让模型知道这不是一条需要回答的新话题；
+ * 提醒那两条不进来——提醒开口就说「你停下来了」，而注入发生在会话还在干活
+ * 的时候，那句话此刻是假话。
+ *
+ * 自动任务模式关着（或那段文字被清空）时没有要注入的内容，返回空字符串。
+ * @param options - resolved options.
+ * @returns the text to inject, or an empty string when there is none.
+ */
+function injectionText(options) {
+  if (!options.autoTaskMode) return ''
+  const hint = String(options.autoTaskHint ?? '').trim()
+  if (hint === '') return ''
+  return `${INJECTION_PREAMBLE}\n\n${hint}`
+}
+
 /** Freeze one message deeply, mirroring the harness message contract. */
 function deepFreeze(value) {
   if (Array.isArray(value)) return Object.freeze(value.map(deepFreeze))
@@ -423,6 +448,10 @@ export function apply(ctx, config = {}) {
       lastTurnCompleted: false,
       lastNudgeAt: 0,
       enabledAt: record.enabled === true ? Date.now() : 0,
+      injectedAt: restoreCount(record.injectedAt),
+      injectedId: typeof record.injectedId === 'string' ? record.injectedId : '',
+      hintTimer: undefined,
+      hintDueAt: 0,
     })
     if (record.enabled === true) enabled.add(id)
     if (record.halted === 'done' || record.halted === 'blocked' || record.halted === 'paused') halted.set(id, record.halted)
@@ -454,6 +483,8 @@ export function apply(ctx, config = {}) {
         probes: state.probes,
         nudges: state.nudges,
         recentNudges: state.recentNudges,
+        injectedAt: state.injectedAt,
+        injectedId: state.injectedId,
       }
     }
     writeRecords(ctx, sessions)
@@ -478,7 +509,7 @@ export function apply(ctx, config = {}) {
   const stateFor = (session) => {
     const existing = states.get(session.id)
     if (existing !== undefined) return existing
-    const state = { timer: undefined, token: 0, nudges: 0, idleNudges: 0, probes: 0, recentNudges: [], lastTurnCompleted: false, lastNudgeAt: 0, enabledAt: 0 }
+    const state = { timer: undefined, token: 0, nudges: 0, idleNudges: 0, probes: 0, recentNudges: [], lastTurnCompleted: false, lastNudgeAt: 0, enabledAt: 0, injectedAt: 0, injectedId: '', hintTimer: undefined, hintDueAt: 0 }
     states.set(session.id, state)
     return state
   }
@@ -629,6 +660,111 @@ export function apply(ctx, config = {}) {
     schedulePersist()
     ctx.logger.info(`spur: 已提醒会话 ${String(agent.id)}（第 ${attempt} 次）`)
     return true
+  }
+
+  /**
+   * 把面板里的「追加的提示词」塞进还在干活的会话。
+   *
+   * `inject` 是唯一既不叫醒驱动、也不开新回合的投放方式：它把文本排进「下一步」
+   * 队列，正在跑的驱动在最近的步骤边界领用，手头这一步不受任何影响。这正好是
+   * 本功能要的那个窗口——用户刚把开关拨开，模型还不知道这些规矩，而第一条提醒
+   * 要等会话停下来才可能发出。
+   * @param agent - 会话的智能体。
+   * @param state - 它的状态。
+   * @returns 是否交给了它。
+   */
+  const injectHint = (agent, state) => {
+    // 空闲的会话不会领用「下一步」队列：这条消息会一直躺在收件箱里，等用户下次
+    // 说话时突然跟他的话一起冒出来。空闲时不需要注入，第一条提醒本来就带同样的规矩。
+    if (agent.status !== 'running') return false
+    const text = injectionText(options)
+    // 自动任务模式关着就没有要注入的文字，静默跳过。
+    if (text === '') return false
+    const message = nudgeMessage(text, '追加的提示词（开关打开时注入）')
+    try {
+      agent.inject(message)
+    } catch (error) {
+      ctx.logger.warn(`spur: 向会话 ${String(agent.id)} 注入追加的提示词失败：${describeThrown(error)}`)
+      return false
+    }
+    state.injectedAt = Date.now()
+    // 记下这条消息的身份：它还可能留在收件箱里，关掉开关时能干净撤回。
+    state.injectedId = message.id
+    schedulePersist()
+    ctx.logger.info(`spur: 已向会话 ${String(agent.id)} 注入追加的提示词`)
+    return true
+  }
+
+  /**
+   * 撤回一条还没被领用的注入。
+   *
+   * 注入的消息先躺在会话的「下一步」队列里，模型领用之后才成为正式历史。队列里
+   * 的这一条能干净删掉：`inbox.remove` 走收件箱的丢弃路径，会话记录里不会留下它。
+   * 已经领用的那条删不掉——会话是追加式日志，表面节点只能用「替换」改写，而且
+   * 那一步模型已经读过、token 也已经花掉了。
+   * @param agent - 会话的智能体。
+   * @param state - 它的状态。
+   * @returns 是否真的撤回了。
+   */
+  const retractInjection = (agent, state) => {
+    const messageId = state.injectedId
+    if (messageId === '') return false
+    state.injectedId = ''
+    let removed = false
+    try {
+      removed = agent.inbox?.remove(messageId) === true
+    } catch (error) {
+      ctx.logger.warn(`spur: 撤回会话 ${String(agent.id)} 的注入失败：${describeThrown(error)}`)
+      return false
+    }
+    if (removed) {
+      // 那条消息已经不在了，面板上「已注入」也就不再成立。
+      state.injectedAt = 0
+      ctx.logger.info(`spur: 已撤回会话 ${String(agent.id)} 还没领用的注入`)
+    } else {
+      ctx.logger.info(`spur: 会话 ${String(agent.id)} 的注入已经进了历史，撤不回`)
+    }
+    schedulePersist()
+    return removed
+  }
+
+  /**
+   * 取消一次还没到点的注入。
+   * @param state - 持有计时器的会话状态。
+   */
+  const clearHint = (state) => {
+    if (state.hintTimer !== undefined) {
+      clearTimeout(state.hintTimer)
+      state.hintTimer = undefined
+    }
+  }
+
+  /**
+   * 反悔期结束的那一刻把「追加的提示词」注入一次。
+   *
+   * 这条计时器独立于提醒计时器：回合活动会把提醒计时器作废（时间戳对不上），
+   * 而反悔期是从用户拨开关那一下开始算的，不该被会话自己的活动重置。到点只做
+   * 一件事——会话还在跑就注入；已经空了就什么也不做，等第一条提醒带上那段文字。
+   * @param agent - 会话的智能体。
+   * @param state - 它的状态。
+   * @param delayMs - 距离反悔期结束还有多久。
+   */
+  const scheduleHint = (agent, state, delayMs) => {
+    clearHint(state)
+    const timer = setTimeout(() => {
+      state.hintTimer = undefined
+      state.hintDueAt = 0
+      try {
+        if (!enabled.has(agent.session.id) || halted.has(agent.session.id)) return
+        if (ctx.agents.get(agent.id) !== agent) return
+        injectHint(agent, state)
+      } catch (error) {
+        ctx.logger.warn(`spur: 注入计时器出错：${describeThrown(error)}`)
+      }
+    }, Math.max(0, delayMs))
+    // 挂起的注入同样不能把进程留住。
+    if (typeof timer.unref === 'function') timer.unref()
+    state.hintTimer = timer
   }
 
   /**
@@ -994,6 +1130,11 @@ export function apply(ctx, config = {}) {
       return
     }
     if (!enabled.has(sessionId)) return
+    // 页面刷新会把会话拆掉再接回来：反悔期还没过完就换了一个智能体，注入计时器
+    // 攥着旧的那个，这里按剩余时间重新排一次。
+    if (state.hintDueAt > 0 && state.hintTimer === undefined) {
+      scheduleHint(agent, state, Math.max(0, state.hintDueAt - Date.now()))
+    }
     // A page refresh detaches and re-creates the agent; the timer it owned is
     // gone, so a watched session gets a fresh cool-down instead of going quiet.
     if (agent.status === 'idle' && graceMs() > 0) armIn(agent, state, graceMs())
@@ -1004,7 +1145,12 @@ export function apply(ctx, config = {}) {
     // session's record: only the timers that point at this dead agent go away.
     const sessionId = agent.session.id
     const state = states.get(sessionId)
-    if (state !== undefined) disarm(state)
+    if (state !== undefined) {
+      disarm(state)
+      // 注入计时器攥着这个已经死掉的智能体；留着它到点只会白跑一趟。到期时刻
+      // 仍然保留，重连时按剩余时间重排。
+      clearHint(state)
+    }
     cancelShutdown(sessionId)
   })
 
@@ -1017,7 +1163,10 @@ export function apply(ctx, config = {}) {
     while (states.size > limit) {
       const oldest = states.keys().next().value
       const state = states.get(oldest)
-      if (state !== undefined) disarm(state)
+      if (state !== undefined) {
+        disarm(state)
+        clearHint(state)
+      }
       states.delete(oldest)
       enabled.delete(oldest)
       halted.delete(oldest)
@@ -1039,11 +1188,19 @@ export function apply(ctx, config = {}) {
   })
 
   ctx.effect(() => () => {
+    // 卸载前把还躺在收件箱里的注入撤掉：关掉插件等于不再要这条要求。
+    for (const [id, state] of states) {
+      const agent = ctx.agents.get(id)
+      if (agent !== undefined) retractInjection(agent, state)
+    }
     // The final record write is synchronous and runs before the maps are
     // cleared, so a reload hands the next instance the state it had.
     if (persistTimer !== undefined) clearTimeout(persistTimer)
     persistRecords()
-    for (const state of states.values()) disarm(state)
+    for (const state of states.values()) {
+      disarm(state)
+      clearHint(state)
+    }
     states.clear()
     enabled.clear()
     halted.clear()
@@ -1070,6 +1227,9 @@ export function apply(ctx, config = {}) {
       // The exact message the next reminder would deliver, so the panel can show
       // what the model will read instead of describing it.
       reminder: reminderText(options, availableContextTools(ctx)),
+      // The other text this plugin can hand the model: the panel's appended
+      // instructions, injected into a session that is still working.
+      injection: injectionText(options),
       session: sessionId === undefined ? null : {
         id: sessionId,
         live: agent !== undefined,
@@ -1080,6 +1240,7 @@ export function apply(ctx, config = {}) {
         probes: state?.probes ?? 0,
         recentNudges: state?.recentNudges ?? [],
         armed: state?.timer !== undefined,
+        injectedAt: state?.injectedAt ?? 0,
         shutdownAt: shutdownDue.get(sessionId)?.at ?? null,
         shutdownIssued: shutdownIssued.has(sessionId),
         shutdownDeadline: shutdownIssued.get(sessionId)?.until ?? null,
@@ -1116,7 +1277,11 @@ export function apply(ctx, config = {}) {
             const next = raw !== null && typeof raw === 'object' && !Array.isArray(raw)
               ? resolveOptions(ctx, raw, options)
               : options
-            return jsonResponse({ ok: true, reminder: reminderText(next, availableContextTools(ctx)) })
+            return jsonResponse({
+              ok: true,
+              reminder: reminderText(next, availableContextTools(ctx)),
+              injection: injectionText(next),
+            })
           }
           if (action === 'config') {
             const raw = body?.config
@@ -1154,6 +1319,10 @@ export function apply(ctx, config = {}) {
               if (live !== undefined) {
                 const state = stateFor(live.session)
                 state.enabledAt = Date.now()
+                // 「追加的提示词」在同一个反悔期结束时注入，和第一条提醒同一个
+                // 时刻：拨开开关时用户往往还在改设置，注入早了会带上旧的那版文字。
+                state.hintDueAt = Date.now() + graceMs()
+                scheduleHint(live, state, graceMs())
                 // With a cool-down configured, the first check happens when it is
                 // over; without one there is nothing to schedule and the next idle
                 // transition (or the watchdog) takes it from here.
@@ -1163,7 +1332,16 @@ export function apply(ctx, config = {}) {
             } else {
               enabled.delete(sessionId)
               const state = states.get(sessionId)
-              if (state !== undefined) disarm(state)
+              if (state !== undefined) {
+                disarm(state)
+                // 关掉开关就撤销还没到点的注入：用户已经反悔了。
+                state.hintDueAt = 0
+                clearHint(state)
+                // 已经注进去的那条，如果还躺在收件箱里，一起撤掉；已经进了
+                // 历史的撤不掉，只在日志里记一句。
+                const live = ctx.agents.get(sessionId)
+                if (live !== undefined) retractInjection(live, state)
+              }
               schedulePersist()
             }
             return jsonResponse({ ok: true, ...snapshot(sessionId) })

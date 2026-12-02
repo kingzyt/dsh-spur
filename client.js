@@ -42,6 +42,7 @@ window.__ModuleLoader__.load({
       'session.shutdownCancelled': '已撤销关机。',
       'session.runningHint': '会话正在跑，保活提醒不会打扰它；等它停下来，再按间隔排下一次提醒。',
       'session.armed': '已排定：等它下次空闲时按流程检查。',
+      'session.injected': '追加的提示词已注入：{time}（打开开关时会话在跑，下一步就会读到）。',
       'session.nudgeNow': '立即提醒一次',
       'session.nudgeQueued': '已排入下一次提醒。',
       'session.probes': '探查 {probes} 次 · 提醒 {nudges} 次',
@@ -63,6 +64,9 @@ window.__ModuleLoader__.load({
       'reminder.hint': '这是到点时会发给会话的消息原文（跟随已保存的设置与上下文工具）。',
       'reminder.draft': '上面是未保存草稿的预览；约半秒后自动保存，之后按这段发送。',
       'reminder.empty': '（当前设置下这条提醒只有开头一句）',
+      'reminder.injectionTitle': '打开开关时注入的文字',
+      'reminder.injectionHint': '正文就是上面「追加的提示词」的原文，前面加一行「以下是常驻要求，不用回复」。拨开会话开关时如果会话还在跑，这段会排进它的下一步上下文：不叫醒、不开新回合、不打断手头的动作。空闲的会话不注入——第一条提醒本来就带这段文字。关掉开关（或停用插件）时，还没被模型领用的那条会从收件箱撤掉；已经进了会话历史的撤不掉。',
+      'reminder.injectionEmpty': '（自动任务模式关闭，或「追加的提示词」是空的：打开开关时不注入任何文字）',
       'params.autoTask': '自动任务模式（追加多步任务提示）',
       'params.autoTaskHint': '打开后每条提醒末尾追加下面这段文字。',
       'params.autoTaskText': '追加的提示词',
@@ -99,6 +103,7 @@ window.__ModuleLoader__.load({
       'session.shutdownCancelled': 'Shutdown cancelled.',
       'session.runningHint': 'The session is running; the keep-alive reminder keeps out of the way and re-arms after it stops.',
       'session.armed': 'Scheduled: checks again when the session next goes idle.',
+      'session.injected': 'Appended instructions injected at {time} (the session was running when the switch went on, so it reads them at its next step).',
       'session.nudgeNow': 'Nudge now',
       'session.nudgeQueued': 'Queued for the next turn.',
       'session.probes': 'Probes: {probes} · reminders: {nudges}',
@@ -120,6 +125,9 @@ window.__ModuleLoader__.load({
       'reminder.hint': 'The exact text the next reminder delivers, following the saved settings and the registered context tools.',
       'reminder.draft': 'The text above previews the unsaved draft; it saves itself in about half a second and is sent from then on.',
       'reminder.empty': '(Under the current settings this reminder is just the opening line.)',
+      'reminder.injectionTitle': 'Text injected when the switch goes on',
+      'reminder.injectionHint': 'The body is exactly the text in the field above, preceded by one line, “以下是常驻要求，不用回复”. Turning the session switch on while the session is still running queues it for the next step: it wakes nothing, opens no turn, and interrupts nothing in flight. An idle session gets nothing here, because the first reminder already carries this text. Turning the switch off (or disabling the plugin) withdraws an injection the model has not claimed yet; one that already entered the history cannot be withdrawn.',
+      'reminder.injectionEmpty': '(Auto-task mode is off, or the field above is empty: switching on injects nothing.)',
       'params.autoTask': 'Auto-task mode (append the multi-step instructions)',
       'params.autoTaskHint': 'When on, every reminder carries the text below at its end.',
       'params.autoTaskText': 'Instructions to append',
@@ -322,7 +330,14 @@ window.__ModuleLoader__.load({
             body: JSON.stringify({ action: 'preview', sessionId, config: draft }),
           })
             .then((response) => (response.ok ? response.json() : undefined))
-            .then((body) => { if (live && body?.ok === true && typeof body.reminder === 'string') setPreview(body.reminder) })
+            .then((body) => {
+              if (live && body?.ok === true && typeof body.reminder === 'string') {
+                setPreview({
+                  reminder: body.reminder,
+                  injection: typeof body.injection === 'string' ? body.injection : '',
+                })
+              }
+            })
             .catch(() => {})
         }, 150)
         return () => { live = false; clearTimeout(timer) }
@@ -451,6 +466,8 @@ window.__ModuleLoader__.load({
       const setField = (key) => (value) => { updateDraft({ ...draft, [key]: value }) }
 
       const tools = state.tools ?? { usage: false, compact: false }
+      // 打开开关时注入的就是「追加的提示词」原文；空表示自动任务模式关着，什么也不注入。
+      const injected = String(preview?.injection ?? state.injection ?? '')
       const toolHint = tools.compact && tools.usage ? null : (tools.usage ? t('tools.partial') : t('tools.missing'))
       const statusText = !live ? t('session.state.absent') : running ? t('session.state.running') : t('session.state.idle')
       const canNudge = live && on && !running
@@ -502,6 +519,11 @@ window.__ModuleLoader__.load({
             ? h('div', { style: styles.hint }, t('session.armed'))
             : null,
           h('div', { style: styles.hint }, format(t('session.probes'), { probes, nudges })),
+          session !== null && typeof session.injectedAt === 'number' && session.injectedAt > 0
+            ? h('div', { style: styles.hint }, format(t('session.injected'), {
+              time: new Date(session.injectedAt).toTimeString().slice(0, 8),
+            }))
+            : null,
           h('div', { style: styles.hint }, recent.length > 0
             ? format(t('session.recent'), { times: recent.map((at) => new Date(at).toTimeString().slice(0, 8)).join(' / ') })
             : t('session.noRecent')),
@@ -545,8 +567,13 @@ window.__ModuleLoader__.load({
 
         h('div', { style: styles.section },
           h('div', { style: styles.sectionTitle }, t('reminder.title')),
-          h('div', { style: styles.pre }, String(preview ?? state.reminder ?? '')),
-          h('div', { style: styles.hint }, t(preview === null ? 'reminder.hint' : 'reminder.draft'))),
+          h('div', { style: styles.pre }, String(preview?.reminder ?? state.reminder ?? '')),
+          h('div', { style: styles.hint }, t(preview === null ? 'reminder.hint' : 'reminder.draft')),
+          h('div', { style: { ...styles.sectionTitle, marginTop: 12 } }, t('reminder.injectionTitle')),
+          injected === ''
+            ? h('div', { style: styles.hint }, t('reminder.injectionEmpty'))
+            : h('div', { style: styles.pre }, injected),
+          h('div', { style: styles.hint }, t('reminder.injectionHint'))),
 
         toolHint === null ? null : h('div', { style: styles.hint }, toolHint),
         state.storage === false ? h('div', { style: styles.hint }, t('storageMissing')) : null,

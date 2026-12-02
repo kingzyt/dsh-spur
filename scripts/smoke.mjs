@@ -40,6 +40,8 @@ function createHarness(config, env = {}) {
   const agents = new Map()
   const routes = []
   const tools = []
+  /** 插件注册过的卸载器，`dispose()` 按注册顺序倒着拆，和 Cordis 一致。 */
+  const effectDisposers = []
 
   const emit = (event, ...args) => {
     for (const listener of listeners.get(event) ?? []) listener(...args)
@@ -59,9 +61,11 @@ function createHarness(config, env = {}) {
     },
     effect(factory) {
       const dispose = factory()
-      return () => {
+      const disposer = () => {
         if (typeof dispose === 'function') dispose()
       }
+      effectDisposers.push(disposer)
+      return disposer
     },
     tools: {
       register(definition) {
@@ -139,13 +143,31 @@ function createHarness(config, env = {}) {
         status,
         inbox: { hasPending },
         delivered: [],
+        injected: [],
         sections: [],
         ctx: { systemPrompt: { section: () => () => {} } },
+        inbox: {
+          hasPending,
+          // 桩收件箱只模拟「下一步」队列里那一条注入：领用之前可以删掉，
+          // 领用之后 remove 返回 false。
+          pending: new Set(),
+          removed: [],
+          remove(messageId) {
+            this.removed.push(messageId)
+            return this.pending.delete(messageId)
+          },
+        },
         followup(message) {
           if (this.status !== 'idle') throw new Error('agent is busy')
           this.delivered.push(message)
           this.status = 'running'
           emit('agent/status', { agent: this, status: 'running' })
+        },
+        // 真实实现是排进「下一步」队列、不叫醒驱动；桩只记下来，状态保持不变——
+        // 这正是注入不该有副作用的地方。
+        inject(message) {
+          this.injected.push(message)
+          this.inbox.pending.add(message.id)
         },
       }
       agents.set(session.id, agent)
@@ -177,6 +199,11 @@ function createHarness(config, env = {}) {
     disposeAgent(agent) {
       agents.delete(agent.id)
       emit('agent/disposed', { agent })
+    },
+    /** 模拟插件卸载：倒着跑一遍注册过的 effect 卸载器。 */
+    dispose() {
+      for (const disposer of [...effectDisposers].reverse()) disposer()
+      effectDisposers.length = 0
     },
     async call(path, init) {
       const pathname = path.split('?')[0]
@@ -883,6 +910,150 @@ const WAIT = 220
 }
 
 // 清掉设置文件，后面的用例从默认值开始
+rmSync(join(settingsRoot, 'spur'), { recursive: true, force: true })
+
+// ── 反悔期结束时把「追加的提示词」注入正在运行的会话 ─────────────────────────
+{
+  // 反悔期 50 毫秒：到点之前一条都不发，到点之后正好一条。
+  const h = createHarness({ idleGapMinutes: 0.002, enableGraceSeconds: 0.05, autoTaskMode: true }, {})
+  const { session, agent } = h.addAgent({ status: 'running' })
+  await h.enable(session.id)
+  check('inject: nothing inside the cool-down', agent.injected.length, 0)
+  await sleep(WAIT)
+  check('inject: one message once it ends', agent.injected.length, 1)
+  // 注入不是提醒：它不能开新回合，也不能叫醒驱动。
+  check('inject: nothing delivered as a follow-up', agent.delivered.length, 0)
+  const state = await h.callJson(`/api/spur.state?sessionId=${session.id}`)
+  const text = agent.injected[0]?.content?.[0]?.text ?? ''
+  const hint = String(state.body.config.autoTaskHint).trim()
+  // 注入的正文就是面板里那段「追加的提示词」原文，前面只加一行说明。
+  check('inject: preamble then the appended text', text, `以下是常驻要求，不用回复\n\n${hint}`)
+  checkTrue('inject: carries the auto-task text', text.includes('一直做到最后一步'))
+  // 提醒那两条（开场白与预算那行）不进来：会话还在跑，「你停下来了」是假话。
+  checkTrue('inject: no reminder opening', !text.includes('你停下来了'))
+  checkTrue('inject: no reminder budget line', !text.includes('才需要担心预算'))
+  check('inject: message source', agent.injected[0]?.source?.kind, 'spur')
+  check('inject: snapshot reports the time', typeof state.body.session.injectedAt, 'number')
+  checkTrue('inject: snapshot has a timestamp', state.body.session.injectedAt > 0)
+  check('inject: snapshot carries the text', state.body.injection, `以下是常驻要求，不用回复\n\n${hint}`)
+}
+{
+  // 空闲的会话不注入：那条消息会一直躺在收件箱里，等用户下次开口时突然冒出来。
+  const h = createHarness({ idleGapMinutes: 0.002, enableGraceSeconds: 0.05, autoTaskMode: true }, {})
+  const { session, agent } = h.addAgent({ status: 'idle' })
+  await h.enable(session.id)
+  await sleep(WAIT)
+  check('inject: idle session gets nothing', agent.injected.length, 0)
+  check('inject: but the reminder still arrives', agent.delivered.length, 1)
+}
+{
+  // 自动任务模式关着就没有要注入的文字：不注入，也不留下注入时刻。
+  const h = createHarness({ idleGapMinutes: 0.002 }, {})
+  const { session, agent } = h.addAgent({ status: 'running' })
+  await h.enable(session.id)
+  await sleep(WAIT)
+  check('inject: off auto-task mode injects nothing', agent.injected.length, 0)
+  const state = await h.callJson(`/api/spur.state?sessionId=${session.id}`)
+  check('inject: no timestamp without text', state.body.session.injectedAt, 0)
+}
+{
+  // 反悔期里关掉开关就撤销注入：用户已经反悔了。
+  const h = createHarness({ idleGapMinutes: 0.002, enableGraceSeconds: 0.05, autoTaskMode: true }, {})
+  const { session, agent } = h.addAgent({ status: 'running' })
+  await h.enable(session.id)
+  await h.enable(session.id, false)
+  await sleep(WAIT)
+  check('inject: switching off inside the cool-down cancels it', agent.injected.length, 0)
+}
+{
+  // 注入之后、模型领用之前关掉开关：那条消息从收件箱里撤掉，历史里不留痕。
+  const h = createHarness({ idleGapMinutes: 0.002, enableGraceSeconds: 0.05, autoTaskMode: true }, {})
+  const { session, agent } = h.addAgent({ status: 'running' })
+  await h.enable(session.id)
+  await sleep(WAIT)
+  check('retract: injected first', agent.injected.length, 1)
+  await h.enable(session.id, false)
+  check('retract: removed from the inbox', agent.inbox.removed, [agent.injected[0].id])
+  check('retract: the queue is empty again', agent.inbox.pending.size, 0)
+  const state = await h.callJson(`/api/spur.state?sessionId=${session.id}`)
+  // 撤回之后面板不该再说「已注入」。
+  check('retract: the panel forgets the timestamp', state.body.session.injectedAt, 0)
+}
+{
+  // 已经被模型领用的那条撤不掉：remove 返回 false，面板仍保留注入时刻。
+  const h = createHarness({ idleGapMinutes: 0.002, autoTaskMode: true }, {})
+  const { session, agent } = h.addAgent({ status: 'running' })
+  await h.enable(session.id)
+  await sleep(WAIT)
+  check('retract: injected', agent.injected.length, 1)
+  // 模拟模型领用：消息离开「下一步」队列，成为正式历史。
+  agent.inbox.pending.clear()
+  await h.enable(session.id, false)
+  check('retract: the removal was attempted', agent.inbox.removed.length, 1)
+  checkTrue('retract: the log admits it cannot be withdrawn', h.logs.info.some((line) => line.includes('撤不回')))
+  const state = await h.callJson(`/api/spur.state?sessionId=${session.id}`)
+  checkTrue('retract: the panel keeps the timestamp', state.body.session.injectedAt > 0)
+}
+{
+  // 关掉整个插件也撤：卸载时把还躺在收件箱里的注入删掉。
+  const h = createHarness({ idleGapMinutes: 0.002, autoTaskMode: true }, {})
+  const { session, agent } = h.addAgent({ status: 'running' })
+  await h.enable(session.id)
+  await sleep(WAIT)
+  check('retract on unload: injected', agent.injected.length, 1)
+  h.dispose()
+  check('retract on unload: removed', agent.inbox.removed, [agent.injected[0].id])
+}
+{
+  // 每次拨开算一次：关掉再打开，提示词会重新注入一遍。
+  const h = createHarness({ idleGapMinutes: 0.002, autoTaskMode: true }, {})
+  const { session, agent } = h.addAgent({ status: 'running' })
+  await h.enable(session.id, false)
+  await sleep(WAIT)
+  check('inject: switching off injects nothing', agent.injected.length, 0)
+  await h.enable(session.id, true)
+  await sleep(WAIT)
+  check('inject: first enable', agent.injected.length, 1)
+  await h.enable(session.id, false)
+  await h.enable(session.id, true)
+  await sleep(WAIT)
+  check('inject: once per enable', agent.injected.length, 2)
+}
+{
+  // 声明停住的会话被重新打开时，先清标记再注入。
+  const h = createHarness({ idleGapMinutes: 0.002, autoTaskMode: true }, {})
+  const { session, agent } = h.addAgent({ status: 'running' })
+  await h.callTool(agent, { reply: '暂停' })
+  await h.enable(session.id)
+  await sleep(WAIT)
+  check('inject: after re-enabling a halted session', agent.injected.length, 1)
+}
+{
+  // 页面刷新：反悔期还没过完就换了智能体，提示词仍然在到点时落到新会话上。
+  const h = createHarness({ idleGapMinutes: 0.002, enableGraceSeconds: 0.05, autoTaskMode: true }, {})
+  const { session, agent } = h.addAgent({ status: 'running' })
+  await h.enable(session.id)
+  h.disposeAgent(agent)
+  const revived = h.reviveAgent(session, { status: 'running' })
+  await sleep(WAIT)
+  check('inject: survives a refresh inside the cool-down', revived.agent.injected.length, 1)
+  check('inject: the dead agent gets nothing', agent.injected.length, 0)
+}
+{
+  // 预览：自动任务模式关着就没有注入文字，打开后等于草稿里的那段。
+  const h = createHarness({ idleGapMinutes: 0.002 }, {})
+  const state = await h.callJson('/api/spur.state')
+  check('inject preview: empty while auto-task mode is off', state.body.injection, '')
+  const preview = await h.callJson('/api/spur.action', {
+    method: 'POST',
+    body: JSON.stringify({ action: 'preview', config: { ...state.body.config, autoTaskMode: true } }),
+  })
+  check('inject preview: renders the draft', preview.body.injection, `以下是常驻要求，不用回复\n\n${String(state.body.config.autoTaskHint).trim()}`)
+  const after = await h.callJson('/api/spur.state')
+  check('inject preview: does not save', after.body.injection, '')
+}
+
+// 清掉设置文件，继续后面的用例
 rmSync(join(settingsRoot, 'spur'), { recursive: true, force: true })
 
 // ── 没有 connection 服务时：工具还在，但没有面板路由 ─────────────────────────
