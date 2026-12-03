@@ -454,7 +454,12 @@ export function apply(ctx, config = {}) {
       hintDueAt: 0,
     })
     if (record.enabled === true) enabled.add(id)
-    if (record.halted === 'done' || record.halted === 'blocked' || record.halted === 'paused') halted.set(id, record.halted)
+    if (record.halted === 'done' || record.halted === 'blocked' || record.halted === 'paused') {
+      halted.set(id, record.halted)
+      // 停用标签与「开关开着」不该同时存在。老记录里两样都在时按标签为准：面板
+      // 一直都把它显示成关闭，别让底层状态偷偷相反。
+      enabled.delete(id)
+    }
   }
 
   /**
@@ -989,11 +994,21 @@ export function apply(ctx, config = {}) {
       const label = normalizeLabel(args?.reply)
       const reason = HALT_LABELS.get(label)
       if (reason !== undefined) {
+        // 停用标签本身就是「别再叫我了」：它顺带把开关关掉，这样面板上的状态、
+        // 记录里的状态和实际在跑的东西不会三样不一致。
+        const watched = enabled.has(sessionId)
         halted.set(sessionId, reason)
+        enabled.delete(sessionId)
         schedulePersist()
         const state = states.get(sessionId)
-        if (state !== undefined) disarm(state)
-        scheduleShutdown(agent)
+        if (state !== undefined) {
+          disarm(state)
+          state.hintDueAt = 0
+          clearHint(state)
+        }
+        // 只有「用户开着开关时由会话自己停下」这一种才安排关机：已经被关掉的
+        // 会话不能替用户关掉这台机器。
+        if (watched) scheduleShutdown(agent)
       }
       return Promise.resolve({
         halted: reason !== undefined,
@@ -1125,8 +1140,9 @@ export function apply(ctx, config = {}) {
     const state = stateFor(agent.session)
     const sessionId = agent.session.id
     if (halted.has(sessionId)) {
-      // The halt survives a detach/attach, so the shutdown check must too.
-      if (options.shutdownOnHalt && !shutdownIssued.has(sessionId)) scheduleShutdown(agent)
+      // 从记录里恢复出来的停用标签只是历史：它不能替用户关掉这台机器。真正该
+      // 发生的那次关机检查是会话停住的那一刻排下的，只活在当前这个插件实例里，
+      // 而且拆装智能体不会取消它（见 agent/disposed）。
       return
     }
     if (!enabled.has(sessionId)) return
@@ -1151,7 +1167,8 @@ export function apply(ctx, config = {}) {
       // 仍然保留，重连时按剩余时间重排。
       clearHint(state)
     }
-    cancelShutdown(sessionId)
+    // 关机检查是给会话排的，不是给这个智能体排的：页面刷新把它拆了再接回来，
+    // 不该顺手取消用户已经接受的关机。
   })
 
   /**
@@ -1183,7 +1200,7 @@ export function apply(ctx, config = {}) {
     // and is pruned by count below instead of by lifecycle.
     const state = states.get(session.id)
     if (state !== undefined) disarm(state)
-    cancelShutdown(session.id)
+    // 同上：关闭页签不等于撤销关机，那次检查跟着会话记录留到到点。
     pruneSessions()
   })
 
@@ -1342,6 +1359,10 @@ export function apply(ctx, config = {}) {
                 const live = ctx.agents.get(sessionId)
                 if (live !== undefined) retractInjection(live, state)
               }
+              // 关掉开关就是「什么都别做」：还没到点的关机检查、已经发起但还在
+              // 宽限期里的关机，一起撤掉。
+              cancelShutdown(sessionId)
+              cancelIssuedShutdown(sessionId)
               schedulePersist()
             }
             return jsonResponse({ ok: true, ...snapshot(sessionId) })

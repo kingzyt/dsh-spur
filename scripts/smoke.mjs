@@ -455,6 +455,75 @@ const WAIT = 220
   check('shutdown: a paused label also fires it', after.body.session.shutdownIssued, true)
 }
 
+// ── 开关关着的时候，会话自己停住不能动这台机器 ───────────────────────────────
+{
+  const h = createHarness({ idleGapMinutes: 0.002, shutdownOnHalt: true, shutdownDryRun: true }, {})
+  const { session, agent } = h.addAgent()
+  // 一次都没打开过开关：标签照样记下来，但关机检查不该排。
+  const reply = await h.callTool(agent, { reply: '已经完成所有任务' })
+  check('shutdown while off: the label is still recorded', reply.halted, true)
+  const state = await h.callJson(`/api/spur.state?sessionId=${session.id}`)
+  check('shutdown while off: nothing scheduled', state.body.session.shutdownAt, null)
+  check('shutdown while off: the switch stays off', state.body.session.enabled, false)
+  await sleep(WAIT * 2)
+  checkTrue('shutdown while off: nothing ran', !h.logs.info.some((line) => line.includes('关机')))
+}
+{
+  // 停住本身就把开关关掉：面板、记录、实际在跑的东西三样一致。
+  const h = createHarness({ idleGapMinutes: 0.002 }, {})
+  const { session, agent } = h.addAgent()
+  await h.enable(session.id)
+  await h.callTool(agent, { reply: '暂停' })
+  const state = await h.callJson(`/api/spur.state?sessionId=${session.id}`)
+  check('halt turns the switch off', state.body.session.enabled, false)
+  check('halt keeps the label', state.body.session.halted, 'paused')
+  await h.runTurn(session, agent)
+  check('halt: no reminder after it', agent.delivered.length, 0)
+}
+{
+  // 页面刷新把会话拆了再接回来：已经排好的关机检查不能因此丢掉。
+  const h = createHarness({ idleGapMinutes: 0.002, shutdownOnHalt: true, shutdownDryRun: true }, {})
+  const { session, agent } = h.addAgent()
+  await h.enable(session.id)
+  await h.callTool(agent, { reply: '已经完成所有任务' })
+  h.disposeAgent(agent)
+  h.reviveAgent(session, { status: 'idle' })
+  const mid = await h.callJson(`/api/spur.state?sessionId=${session.id}`)
+  checkTrue('shutdown: survives a page refresh', typeof mid.body.session.shutdownAt === 'number')
+  await sleep(WAIT * 2)
+  const after = await h.callJson(`/api/spur.state?sessionId=${session.id}`)
+  check('shutdown: still issued after the refresh', after.body.session.shutdownIssued, true)
+}
+{
+  // 关掉开关就是什么都别做：已经排好的关机检查一起撤掉。
+  const h = createHarness({ idleGapMinutes: 0.002, shutdownOnHalt: true, shutdownDryRun: true }, {})
+  const { session, agent } = h.addAgent()
+  await h.enable(session.id)
+  await h.callTool(agent, { reply: '已经完成所有任务' })
+  await h.enable(session.id, false)
+  await sleep(WAIT * 2)
+  const after = await h.callJson(`/api/spur.state?sessionId=${session.id}`)
+  check('shutdown: switching off cancels the pending check', after.body.session.shutdownIssued, false)
+  checkTrue('shutdown: nothing ran after switching off', !h.logs.info.some((line) => line.includes('本应执行关机')))
+}
+{
+  // 上一次运行留下的停用标签只是历史：新一次运行里重连会话不能把机器关掉。
+  const first = createHarness({ idleGapMinutes: 0.002, shutdownOnHalt: true, shutdownDryRun: true }, {})
+  const recorded = first.addAgent()
+  await first.enable(recorded.session.id)
+  await first.callTool(recorded.agent, { reply: '已经完成所有任务' })
+  await sleep(WAIT * 2)
+  first.dispose()
+  const second = createHarness({ idleGapMinutes: 0.002, shutdownOnHalt: true, shutdownDryRun: true }, {})
+  second.reviveAgent({ id: recorded.session.id, header: {} }, { status: 'idle' })
+  const state = await second.callJson(`/api/spur.state?sessionId=${recorded.session.id}`)
+  check('stale halt: the label is restored', state.body.session.halted, 'done')
+  check('stale halt: the switch is restored as off', state.body.session.enabled, false)
+  check('stale halt: nothing scheduled on a fresh run', state.body.session.shutdownAt, null)
+  await sleep(WAIT * 2)
+  checkTrue('stale halt: nothing shuts down', !second.logs.info.some((line) => line.includes('关机')))
+}
+
 // ── 自动任务模式的提示词可改 ─────────────────────────────────────────────────
 {
   const h = createHarness({ idleGapMinutes: 0.002, autoTaskMode: true, autoTaskHint: '只做这一步，别问。' }, {})
