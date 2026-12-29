@@ -32,9 +32,10 @@ window.__ModuleLoader__.load({
       'session.enabled': '在本会话启用保活提醒',
       'session.enabledHint': '默认关闭。打开之后，每个正常结束的回合都会在间隔之后收到一次提醒，直到主智能体声明全部完成或你关掉它。',
       'session.disabledHint': '本会话没有启用：不会收到任何提醒。',
-      'session.doneHint': '主智能体已声明全部完成，提醒已关闭；重新打开开关可以恢复。',
-      'session.blockedHint': '主智能体已声明进行不下去，提醒已关闭；重新打开开关可以恢复。',
-      'session.pausedHint': '主智能体已声明暂停、等你回来再继续，提醒已关闭；重新打开开关可以恢复。',
+      'session.doneHint': '主智能体已声明全部完成，提醒已停止；点「恢复提醒」恢复。',
+      'session.blockedHint': '主智能体已声明进行不下去，提醒已停止；点「恢复提醒」恢复。',
+      'session.pausedHint': '主智能体已声明暂停、等你回来再继续，提醒已停止；点「恢复提醒」恢复。',
+      'session.resume': '恢复提醒',
       'session.shutdown': '已排定关机：约 {minutes} 分钟后检查一次，到点仍停着就执行。',
       'session.shutdownCountdown': '关机将在 {seconds} 秒后执行；点右边可以撤销。',
       'session.shutdownIssued': '已发起关机：宽限期内可以用 shutdown /a 取消。',
@@ -59,7 +60,7 @@ window.__ModuleLoader__.load({
       'params.compactNudges': '连续几次提醒没动静就主动压缩',
       'params.compactNudgesHint': '连续 N 次提醒之间一次工具都没跑，就认为会话被上下文压住了：插件先主动压缩一次，再把它叫醒。0 表示不压缩。',
       'params.shutdown': '任务结束后自动关机',
-      'params.shutdownHint': '主智能体声明「已经完成所有任务」或「进行不下去」之后，隔一个提醒间隔检查一次；那时开关还开着、标签还在就执行关机。Windows 上先给 60 秒宽限，可用 shutdown /a 取消。默认关闭。',
+      'params.shutdownHint': '主智能体声明「已经完成所有任务」之后，隔一个提醒间隔检查一次；那时标签还在（你没有重新打开开关）就执行关机。「暂停」和「进行不下去」不会触发关机。Windows 上先给 60 秒宽限，可用 shutdown /a 取消。默认关闭。',
       'reminder.title': '发给 AI 的提醒',
       'reminder.hint': '这是到点时会发给会话的消息原文（跟随已保存的设置与上下文工具）。',
       'reminder.draft': '上面是未保存草稿的预览；约半秒后自动保存，之后按这段发送。',
@@ -93,9 +94,10 @@ window.__ModuleLoader__.load({
       'session.enabled': 'Enable the keep-alive reminder in this session',
       'session.enabledHint': 'Off by default. Once on, every completed turn gets a reminder after the interval until the main agent says all tasks are done, or you turn it off.',
       'session.disabledHint': 'The keep-alive reminder is off in this session: no reminders at all.',
-      'session.doneHint': 'The main agent said all tasks are done, so reminders stopped; turn the switch back on to resume.',
-      'session.blockedHint': 'The main agent said it cannot continue, so reminders stopped; turn the switch back on to resume.',
-      'session.pausedHint': 'The main agent paused until you are back, so reminders stopped; turn the switch back on to resume.',
+      'session.doneHint': 'The main agent said all tasks are done, so reminders stopped; use “Resume reminders” to continue.',
+      'session.blockedHint': 'The main agent said it cannot continue, so reminders stopped; use “Resume reminders” to continue.',
+      'session.pausedHint': 'The main agent paused until you are back, so reminders stopped; use “Resume reminders” to continue.',
+      'session.resume': 'Resume reminders',
       'session.shutdown': 'Shutdown scheduled: checks once in about {minutes} min and powers off if still halted.',
       'session.shutdownCountdown': 'Shutting down in {seconds}s; use the button to cancel.',
       'session.shutdownIssued': 'Shutdown issued: run shutdown /a within the grace period to cancel.',
@@ -120,7 +122,7 @@ window.__ModuleLoader__.load({
       'params.compactNudges': 'Compact after N reminders without progress',
       'params.compactNudgesHint': 'After N reminders in a row without a single tool run, the plugin compacts the session itself and then wakes it. 0 disables it.',
       'params.shutdown': 'Power off after the task ends',
-      'params.shutdownHint': 'After the main agent reports done or blocked, one gap later the plugin powers the host off if the label is still in place. Windows gets a 60-second grace period; run shutdown /a to cancel. Off by default.',
+      'params.shutdownHint': 'After the main agent reports “all tasks are done”, one gap later the plugin powers the host off if the label is still in place. “paused” and “blocked” never trigger a shutdown. Windows gets a 60-second grace period; run shutdown /a to cancel. Off by default.',
       'reminder.title': 'Message sent to the AI',
       'reminder.hint': 'The exact text the next reminder delivers, following the saved settings and the registered context tools.',
       'reminder.draft': 'The text above previews the unsaved draft; it saves itself in about half a second and is sent from then on.',
@@ -423,10 +425,11 @@ window.__ModuleLoader__.load({
       const config = state.config
       const session = state.session
       const live = session !== null && session.live === true
-      // 'done' or 'blocked': the main agent turned the reminder off by itself.
+      // 'done', 'blocked' or 'paused': the main agent stopped the reminders.
+      // The switch stays whatever the user set it to; a stop label never flips it.
       const halted = session === null ? null : (session.halted ?? null)
-      // The switch is on only while the session really is being watched.
-      const on = session !== null && session.enabled === true && halted === null
+      // 开关只表示用户自己的选择：关着就是插件什么都不做，开着才可能有计时器在跑。
+      const on = session !== null && session.enabled === true
       const probes = session?.probes ?? 0
       const nudges = session?.nudges ?? 0
       const recent = Array.isArray(session?.recentNudges) ? session.recentNudges : []
@@ -470,7 +473,7 @@ window.__ModuleLoader__.load({
       const injected = String(preview?.injection ?? state.injection ?? '')
       const toolHint = tools.compact && tools.usage ? null : (tools.usage ? t('tools.partial') : t('tools.missing'))
       const statusText = !live ? t('session.state.absent') : running ? t('session.state.running') : t('session.state.idle')
-      const canNudge = live && on && !running
+      const canNudge = live && on && halted === null && !running
       const cancelledShutdown = session !== null && session.shutdownIssued === true
       const remainingSeconds = shutdownPending ? Math.max(0, Math.ceil((session.shutdownDeadline - now) / 1_000)) : 0
       const shutdownLive = shutdownPending && remainingSeconds > 0
@@ -495,6 +498,16 @@ window.__ModuleLoader__.load({
           halted === 'done' ? h('div', { style: styles.hint }, t('session.doneHint')) : null,
           halted === 'blocked' ? h('div', { style: styles.hint }, t('session.blockedHint')) : null,
           halted === 'paused' ? h('div', { style: styles.hint }, t('session.pausedHint')) : null,
+          halted !== null
+            ? h('div', { style: styles.row },
+              h('div', { style: styles.grow }),
+              h('button', {
+                type: 'button',
+                disabled: busy || !live,
+                onClick: () => toggleSession(true),
+                style: styles.button(false, busy || !live),
+              }, t('session.resume')))
+            : null,
           halted === null && !on ? h('div', { style: styles.hint }, t('session.disabledHint')) : null,
           shutdownLive
             ? h('div', { style: styles.hint }, format(t('session.shutdownCountdown'), { seconds: remainingSeconds }))

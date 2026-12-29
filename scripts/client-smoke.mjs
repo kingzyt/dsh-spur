@@ -220,25 +220,26 @@ checkTrue('panel: shows the probe and reminder counters', onText.includes('sessi
 checkTrue('panel: lists the recent reminder times', onText.includes('session.recent'))
 checkTrue('panel: enabled allows the manual nudge', findButton(onTree, 'session.nudgeNow')?.props?.disabled === false)
 
-// 主智能体声明完成：开关回到 OFF，说明原因
+// 主智能体声明完成：开关仍是用户拨的 ON，提醒停止，说明原因
 const doneTree = render({ ...baseSession, enabled: true, halted: 'done' })
 const doneText = JSON.stringify(doneTree)
-checkTrue('panel: done shows OFF', doneText.includes('"OFF"'))
+checkTrue('panel: done keeps the switch ON', doneText.includes('"ON"'))
 checkTrue('panel: done explains why', doneText.includes('session.doneHint'))
 checkTrue('panel: done disables the manual nudge', findButton(doneTree, 'session.nudgeNow')?.props?.disabled === true)
+checkTrue('panel: done offers a resume button', findButton(doneTree, 'session.resume') !== undefined)
 
-// 主智能体声明进行不下去：同样是 OFF，但原因文案不同
+// 主智能体声明进行不下去：开关仍是 ON，但原因文案不同
 const blockedTree = render({ ...baseSession, enabled: true, halted: 'blocked' })
 const blockedText = JSON.stringify(blockedTree)
-checkTrue('panel: blocked shows OFF', blockedText.includes('"OFF"'))
+checkTrue('panel: blocked keeps the switch ON', blockedText.includes('"ON"'))
 checkTrue('panel: blocked explains why', blockedText.includes('session.blockedHint'))
 checkTrue('panel: blocked does not reuse the done hint', !blockedText.includes('session.doneHint'))
 checkTrue('panel: blocked disables the manual nudge', findButton(blockedTree, 'session.nudgeNow')?.props?.disabled === true)
 
-// 主智能体声明暂停：同样是 OFF，文案是「等你回来」
+// 主智能体声明暂停：开关仍是 ON，文案是「等你回来」
 const pausedTree = render({ ...baseSession, enabled: true, halted: 'paused' })
 const pausedText = JSON.stringify(pausedTree)
-checkTrue('panel: paused label shows OFF', pausedText.includes('"OFF"'))
+checkTrue('panel: paused label keeps the switch ON', pausedText.includes('"ON"'))
 checkTrue('panel: paused label explains why', pausedText.includes('session.pausedHint'))
 checkTrue('panel: paused label does not reuse other hints', !pausedText.includes('session.doneHint') && !pausedText.includes('session.blockedHint'))
 

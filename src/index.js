@@ -454,12 +454,7 @@ export function apply(ctx, config = {}) {
       hintDueAt: 0,
     })
     if (record.enabled === true) enabled.add(id)
-    if (record.halted === 'done' || record.halted === 'blocked' || record.halted === 'paused') {
-      halted.set(id, record.halted)
-      // 停用标签与「开关开着」不该同时存在。老记录里两样都在时按标签为准：面板
-      // 一直都把它显示成关闭，别让底层状态偷偷相反。
-      enabled.delete(id)
-    }
+    if (record.halted === 'done' || record.halted === 'blocked' || record.halted === 'paused') halted.set(id, record.halted)
   }
 
   /**
@@ -934,19 +929,25 @@ export function apply(ctx, config = {}) {
   }
 
   /**
-   * Arm the auto-shutdown check after one halt label.
+   * Arm the auto-shutdown check after a session reports 「已经完成所有任务」.
    * @param agent - the agent that replied with a halt label.
    */
   const scheduleShutdown = (agent) => {
     if (!options.shutdownOnHalt) return
     const sessionId = agent.session.id
+    // 开关是唯一开关：关着的时候任何停机动作都不能排。
+    if (!enabled.has(sessionId)) return
+    // 只有「已经完成所有任务」才算任务结束；「暂停」和「进行不下去」是在等用户，
+    // 不能关机。
+    if (halted.get(sessionId) !== 'done') return
     cancelShutdown(sessionId)
     const at = Date.now() + gapMs()
     const timer = setTimeout(() => {
       shutdownDue.delete(sessionId)
       const halt = halted.get(sessionId)
-      if (halt === undefined) return
+      if (halt !== 'done') return
       if (!options.shutdownOnHalt) return
+      if (!enabled.has(sessionId)) return
       runShutdown(sessionId, halt)
     }, gapMs())
     if (typeof timer.unref === 'function') timer.unref()
@@ -958,7 +959,7 @@ export function apply(ctx, config = {}) {
     description: [
       '回复保活提醒：在 reply 里写当前状态。',
       '全部任务都做完时填「已经完成所有任务」；确实进行不下去时填「进行不下去」；需要等用户回来才能继续时填「暂停」。',
-      '这三种标签都会关闭本会话的提醒，直到用户在面板里重新打开；填任何其他内容都表示还没做完，提醒继续。',
+      '这三种标签都会让本会话的提醒停止，直到用户在面板里点「恢复提醒」；填任何其他内容都表示还没做完，提醒继续。',
       '只在回复正文里说「完成了」不会关掉提醒，要停就用本工具填标签。',
     ].join(''),
     parameters: {
@@ -978,7 +979,7 @@ export function apply(ctx, config = {}) {
         additionalProperties: false,
         properties: {
           halted: { type: 'boolean', description: 'Whether the reminder for this session was switched off.' },
-          reason: { type: 'string', description: 'The halt reason when halted: done or blocked.' },
+          reason: { type: 'string', description: 'The halt reason when halted: done, blocked, or paused.' },
           text: { type: 'string', description: 'What the plugin did with the label.' },
         },
         required: ['halted', 'text'],
@@ -994,11 +995,9 @@ export function apply(ctx, config = {}) {
       const label = normalizeLabel(args?.reply)
       const reason = HALT_LABELS.get(label)
       if (reason !== undefined) {
-        // 停用标签本身就是「别再叫我了」：它顺带把开关关掉，这样面板上的状态、
-        // 记录里的状态和实际在跑的东西不会三样不一致。
+        // 停用标签就是「别再叫我了」：它只停提醒，不动用户拨的开关。
         const watched = enabled.has(sessionId)
         halted.set(sessionId, reason)
-        enabled.delete(sessionId)
         schedulePersist()
         const state = states.get(sessionId)
         if (state !== undefined) {
@@ -1006,19 +1005,20 @@ export function apply(ctx, config = {}) {
           state.hintDueAt = 0
           clearHint(state)
         }
-        // 只有「用户开着开关时由会话自己停下」这一种才安排关机：已经被关掉的
-        // 会话不能替用户关掉这台机器。
+        // 停用标签只停提醒，不动用户拨的开关：开关关着就是什么都不做。只有
+        // 「用户开着开关时由会话自己声明『已经完成所有任务』」才安排关机；
+        // 「暂停」「进行不下去」是在等用户，不关机。
         if (watched) scheduleShutdown(agent)
       }
       return Promise.resolve({
         halted: reason !== undefined,
         ...reason === undefined ? {} : { reason },
         text: reason === 'done'
-          ? '已记录「已经完成所有任务」：本会话的提醒关闭，直到用户在面板里重新打开。'
+          ? '已记录「已经完成所有任务」：本会话的提醒停止，直到用户在面板里点「恢复提醒」。'
           : reason === 'blocked'
-            ? '已记录「进行不下去」：本会话的提醒关闭，用户会在面板里看到卡住的原因类别，重新打开即恢复。'
+            ? '已记录「进行不下去」：本会话的提醒停止，用户会在面板里看到卡住的原因类别，点「恢复提醒」即恢复。'
             : reason === 'paused'
-              ? '已记录「暂停」：本会话的提醒关闭，用户回来后重新打开开关即恢复。'
+              ? '已记录「暂停」：本会话的提醒停止，用户回来后点「恢复提醒」即恢复。'
               : `已记录「${label === '' ? '（空）' : label}」：本会话的提醒继续。`,
       })
     },
@@ -1315,6 +1315,9 @@ export function apply(ctx, config = {}) {
             if (!options.shutdownOnHalt) {
               for (const entry of shutdownDue.values()) clearTimeout(entry.timer)
               shutdownDue.clear()
+              // An already-issued shutdown still inside its grace period is
+              // cancelled by the same switch.
+              for (const sessionId of [...shutdownIssued.keys()]) cancelIssuedShutdown(sessionId)
             }
             return jsonResponse({ ok: true, ...snapshot(body?.sessionId ?? undefined) })
           }

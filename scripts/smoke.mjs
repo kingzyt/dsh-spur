@@ -289,7 +289,7 @@ const WAIT = 220
   await h.enable(session.id)
   const reply = await h.callTool(agent, { reply: '  已经完成所有任务。 ' })
   check('done label: recorded', [reply.halted, reply.reason], [true, 'done'])
-  checkTrue('done label: result text says closed', reply.text.includes('关闭'))
+  checkTrue('done label: result text says stopped', reply.text.includes('停止'))
   await h.runTurn(session, agent)
   check('done label: no nudge', agent.delivered.length, 0)
   const state = await h.callJson(`/api/spur.state?sessionId=${session.id}`)
@@ -308,7 +308,7 @@ const WAIT = 220
   await h.enable(session.id)
   const reply = await h.callTool(agent, { reply: '进行不下去' })
   check('blocked label: recorded', [reply.halted, reply.reason], [true, 'blocked'])
-  checkTrue('blocked label: result text says closed', reply.text.includes('关闭'))
+  checkTrue('blocked label: result text says stopped', reply.text.includes('停止'))
   await h.runTurn(session, agent)
   check('blocked label: no nudge', agent.delivered.length, 0)
   const state = await h.callJson(`/api/spur.state?sessionId=${session.id}`)
@@ -325,7 +325,7 @@ const WAIT = 220
   await h.enable(session.id)
   const reply = await h.callTool(agent, { reply: '暂停' })
   check('paused label: recorded', [reply.halted, reply.reason], [true, 'paused'])
-  checkTrue('paused label: result text says closed', reply.text.includes('关闭'))
+  checkTrue('paused label: result text says stopped', reply.text.includes('停止'))
   await h.runTurn(session, agent)
   check('paused label: no nudge', agent.delivered.length, 0)
   const state = await h.callJson(`/api/spur.state?sessionId=${session.id}`)
@@ -395,7 +395,7 @@ const WAIT = 220
   const h = createHarness({ idleGapMinutes: 0.002, shutdownOnHalt: true, shutdownDryRun: true }, {})
   const { session, agent } = h.addAgent()
   await h.enable(session.id)
-  await h.callTool(agent, { reply: '进行不下去' })
+  await h.callTool(agent, { reply: '已经完成所有任务' })
   await h.enable(session.id, true)
   await sleep(WAIT * 2)
   const after = await h.callJson(`/api/spur.state?sessionId=${session.id}`)
@@ -428,7 +428,7 @@ const WAIT = 220
   const h = createHarness({ idleGapMinutes: 0.002, shutdownOnHalt: true, shutdownDryRun: true }, {})
   const { session, agent } = h.addAgent()
   await h.enable(session.id)
-  await h.callTool(agent, { reply: '暂停' })
+  await h.callTool(agent, { reply: '已经完成所有任务' })
   await sleep(WAIT * 2)
   await h.enable(session.id, true)
   const after = await h.callJson(`/api/spur.state?sessionId=${session.id}`)
@@ -444,15 +444,49 @@ const WAIT = 220
   await sleep(WAIT * 2)
   checkTrue('shutdown: nothing ran while the option is off', !h.logs.info.some((line) => line.includes('关机')))
 }
+{
+  // 关掉「任务结束后自动关机」这个选项，也要撤掉已经发起、还在宽限期里的关机。
+  const h = createHarness({ idleGapMinutes: 0.002, shutdownOnHalt: true, shutdownDryRun: true }, {})
+  const { session, agent } = h.addAgent()
+  await h.enable(session.id)
+  await h.callTool(agent, { reply: '已经完成所有任务' })
+  await sleep(WAIT * 2)
+  const issued = await h.callJson(`/api/spur.state?sessionId=${session.id}`)
+  check('shutdown option off: issued first', issued.body.session.shutdownIssued, true)
+  const off = await h.callJson('/api/spur.action', {
+    method: 'POST',
+    body: JSON.stringify({ action: 'config', sessionId: session.id, config: { ...issued.body.config, shutdownOnHalt: false } }),
+  })
+  check('shutdown option off: accepted', off.status, 200)
+  check('shutdown option off: issued shutdown aborted', off.body.session.shutdownIssued, false)
+  checkTrue('shutdown option off: abort logged', h.logs.info.some((line) => line.includes('已撤销会话')))
+}
+// 这个用例会写设置文件；后面的用例从默认值开始，别把 shutdownOnHalt: false 带过去。
+rmSync(join(settingsRoot, 'spur'), { recursive: true, force: true })
 
 {
+  // 「暂停」是在等用户回来，不是在完成任务：不能关机。
   const h = createHarness({ idleGapMinutes: 0.002, shutdownOnHalt: true, shutdownDryRun: true }, {})
   const { session, agent } = h.addAgent()
   await h.enable(session.id)
   await h.callTool(agent, { reply: '暂停' })
   await sleep(WAIT * 2)
   const after = await h.callJson(`/api/spur.state?sessionId=${session.id}`)
-  check('shutdown: a paused label also fires it', after.body.session.shutdownIssued, true)
+  check('shutdown: a paused label does not schedule one', after.body.session.shutdownAt, null)
+  check('shutdown: a paused label does not issue one', after.body.session.shutdownIssued, false)
+  checkTrue('shutdown: a paused label logs nothing', !h.logs.info.some((line) => line.includes('本应执行关机')))
+}
+{
+  // 「进行不下去」同样是在等用户，不关机。
+  const h = createHarness({ idleGapMinutes: 0.002, shutdownOnHalt: true, shutdownDryRun: true }, {})
+  const { session, agent } = h.addAgent()
+  await h.enable(session.id)
+  await h.callTool(agent, { reply: '进行不下去' })
+  await sleep(WAIT * 2)
+  const after = await h.callJson(`/api/spur.state?sessionId=${session.id}`)
+  check('shutdown: a blocked label does not schedule one', after.body.session.shutdownAt, null)
+  check('shutdown: a blocked label does not issue one', after.body.session.shutdownIssued, false)
+  checkTrue('shutdown: a blocked label logs nothing', !h.logs.info.some((line) => line.includes('本应执行关机')))
 }
 
 // ── 开关关着的时候，会话自己停住不能动这台机器 ───────────────────────────────
@@ -469,14 +503,15 @@ const WAIT = 220
   checkTrue('shutdown while off: nothing ran', !h.logs.info.some((line) => line.includes('关机')))
 }
 {
-  // 停住本身就把开关关掉：面板、记录、实际在跑的东西三样一致。
+  // 停用标签只停提醒，不动用户拨的开关：开关仍显示开，但不再提醒。
   const h = createHarness({ idleGapMinutes: 0.002 }, {})
   const { session, agent } = h.addAgent()
   await h.enable(session.id)
   await h.callTool(agent, { reply: '暂停' })
   const state = await h.callJson(`/api/spur.state?sessionId=${session.id}`)
-  check('halt turns the switch off', state.body.session.enabled, false)
+  check('halt leaves the switch on', state.body.session.enabled, true)
   check('halt keeps the label', state.body.session.halted, 'paused')
+  check('halt disarms the timer', state.body.session.armed, false)
   await h.runTurn(session, agent)
   check('halt: no reminder after it', agent.delivered.length, 0)
 }
@@ -518,7 +553,7 @@ const WAIT = 220
   second.reviveAgent({ id: recorded.session.id, header: {} }, { status: 'idle' })
   const state = await second.callJson(`/api/spur.state?sessionId=${recorded.session.id}`)
   check('stale halt: the label is restored', state.body.session.halted, 'done')
-  check('stale halt: the switch is restored as off', state.body.session.enabled, false)
+  check('stale halt: the switch is restored as left on', state.body.session.enabled, true)
   check('stale halt: nothing scheduled on a fresh run', state.body.session.shutdownAt, null)
   await sleep(WAIT * 2)
   checkTrue('stale halt: nothing shuts down', !second.logs.info.some((line) => line.includes('关机')))
